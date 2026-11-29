@@ -25,6 +25,7 @@ type CreateSaleInput = {
     cashAmount?: number;
     transferAmount?: number;
     userId?: string;
+    cashSessionId?: string;
     terminalPrefix?: string;
     items: CreateSaleItemInput[];
 };
@@ -40,6 +41,7 @@ type CreateExchangeSaleInput = {
     cashAmount?: number;
     transferAmount?: number;
     userId?: string;
+    cashSessionId?: string;
     terminalPrefix?: string;
     originalSaleId: string;
     returnedItems: ExchangeReturnItemInput[];
@@ -156,10 +158,12 @@ async function generateLocalTicketNumber(terminalPrefix?: string): Promise<strin
     const normalizedPrefix = normalizeTerminalPrefix(terminalPrefix);
 
     const row = await db.getOptional<{ maxTicket: string | null }>(
-        `SELECT MAX(ticketNumber) AS maxTicket
+        `SELECT ticketNumber AS maxTicket
          FROM "Sale"
          WHERE deletedAt IS NULL
-           AND ticketNumber LIKE ?`,
+           AND ticketNumber LIKE ?
+         ORDER BY length(ticketNumber) DESC, ticketNumber DESC
+         LIMIT 1`,
         [`${normalizedPrefix}-%`]
     );
 
@@ -174,6 +178,7 @@ async function createLocalSaleRecord(
         cashAmount?: number;
         transferAmount?: number;
         userId?: string;
+        cashSessionId?: string;
         terminalPrefix?: string;
         items: CreateSaleItemInput[];
     },
@@ -290,9 +295,23 @@ async function createLocalSaleRecord(
             }
         }
 
-        const currentSession = await tx.getOptional<OpenCashSessionRow>(
-            `SELECT id FROM "CashSession" WHERE status = 'OPEN' AND deletedAt IS NULL ORDER BY openingDate DESC LIMIT 1`
-        );
+        const requestedSessionId = input.cashSessionId?.trim() || null;
+        let currentSession = requestedSessionId
+            ? await tx.getOptional<OpenCashSessionRow>(
+                  `SELECT id FROM "CashSession" WHERE id = ? AND status = 'OPEN' AND deletedAt IS NULL LIMIT 1`,
+                  [requestedSessionId]
+              )
+            : null;
+
+        if (!currentSession) {
+            currentSession = await tx.getOptional<OpenCashSessionRow>(
+                `SELECT id FROM "CashSession" WHERE status = 'OPEN' AND deletedAt IS NULL ORDER BY openingDate DESC LIMIT 1`
+            );
+        }
+
+        if (!currentSession?.id) {
+            throw new Error("No hay una caja abierta en la base local para registrar la boleta");
+        }
 
         await tx.execute(
             `
@@ -318,7 +337,7 @@ async function createLocalSaleRecord(
                 input.cashAmount ?? 0,
                 input.transferAmount ?? 0,
                 user.id,
-                currentSession?.id ?? null,
+                currentSession.id,
                 timestamp,
                 timestamp,
                 null,
@@ -366,7 +385,7 @@ async function createLocalSaleRecord(
             );
         }
 
-        if (isExchangeSale && input.total < 0 && currentSession) {
+        if (isExchangeSale && input.total < 0) {
             await tx.execute(
                 `
                     INSERT INTO "CashMovement" (
@@ -437,6 +456,7 @@ const powerSyncMutations: PosRuntimeMutations = {
                     cashAmount: input.cashAmount,
                     transferAmount: input.transferAmount,
                     userId: input.userId,
+                    cashSessionId: input.cashSessionId,
                     terminalPrefix: input.terminalPrefix,
                     items: input.items,
                 },
